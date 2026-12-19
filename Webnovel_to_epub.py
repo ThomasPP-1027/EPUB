@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-# Example usage: python webnovel_to_epub.py --start-url "https://novelping.com/chapter/slime-evolution/chapter-1-01-world-without-hope" --chapters 10 --title "Slime Evolution" --author "NunuXD" --output "epub\Slime Evolution.epub"
+# Example usage: python webnovel_to_epub.py --start-url "https://novelping.com/book/slime-evolution/chapter-1-01-world-without-hope" --chapters 10 --title "Slime Evolution" --author "NunuXD" --output "epub\Slime Evolution.epub"
 # Example usage update: python webnovel_to_epub.py --update --chapters 10 --output "Slime\Slime Evolution.epub"
+# Example usage autosave every 25 chapters: python webnovel_to_epub.py --update --output "Slime Evolution.epub" --save-every 25
 # Example usage Delay: python webnovel_to_epub.py --update --output "Slime Evolution.epub" --delay 0.5 --settle-timeout 3
 r"""
 webnovel_to_epub.py
@@ -119,6 +120,37 @@ NEXT_TEXT_PATTERNS = [
 
 MIN_PARAGRAPH_CHARS_FOR_CONTENT = 200  # sanity floor so we don't grab a stub
 
+# The site the books are read from. If the site moves to a new address
+# again, change this one line (or pass --site for a single run) and add the
+# old address to old_sites below.
+site = "https://novelping.com"
+
+# Previous addresses of the same site. Any chapter URL on one of these -
+# including the "last chapter" saved inside older epubs, used by --update -
+# is switched over to `site` automatically. novelarrow.com also used
+# /chapter/<book>/... where novelping.com uses /book/<book>/..., so that path
+# prefix is rewritten too (see SITE_PATH_REWRITES).
+old_sites = ["https://novelarrow.com"]
+SITE_PATH_REWRITES = [("/chapter/", "/book/")]
+
+# CSS selectors that are known to work for a given site, used whenever the
+# matching --next-selector / --content-selector / --title-selector isn't
+# passed. Keyed by host name (without "www.").
+SITE_DEFAULT_SELECTORS = {
+    "novelping.com": {
+        "next": "a[data-chapter-nav=next]",
+        "content": "#chr-content",
+        "title": ".chr-text",
+    },
+}
+
+# Default for --save-every: save the epub to disk after this many
+# successfully fetched chapters, so a crash, network error or Ctrl+C partway
+# through a long run doesn't throw away everything collected so far. The
+# epub is always saved once more at the end of the run. 0 = only save at the
+# end. Override per run with --save-every N.
+update = 10
+
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -181,9 +213,35 @@ def sanitize_filename(name):
     return name or "book"
 
 
+def _host(url):
+    host = urlparse(url).netloc.lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def migrate_url(url, new_site):
+    """Point a URL from one of the site's old addresses (old_sites) at its
+    current address, e.g.
+        https://novelarrow.com/chapter/slime-evolution/chapter-1
+     -> https://novelping.com/book/slime-evolution/chapter-1
+    URLs on any other site are returned unchanged."""
+    if not url or not new_site:
+        return url
+    old_hosts = {_host(s) for s in old_sites}
+    if _host(url) not in old_hosts or _host(url) == _host(new_site):
+        return url
+    parsed = urlparse(url)
+    path = parsed.path
+    for old_prefix, new_prefix in SITE_PATH_REWRITES:
+        if path.startswith(old_prefix):
+            path = new_prefix + path[len(old_prefix):]
+            break
+    new = urlparse(new_site.rstrip("/"))
+    return parsed._replace(scheme=new.scheme or "https", netloc=new.netloc, path=path).geturl()
+
+
 def strip_site_suffix(title, extra_junk=None):
     """Clean a <title> tag value like 'Chapter 1 - Slime Evolution | NovelArrow'."""
-    junk = ["novelarrow", "novel arrow", "read on"]
+    junk = ["novelarrow", "novel arrow", "novelping", "novel ping", "read on"]
     if extra_junk:
         junk.extend(j.lower() for j in extra_junk)
     for sep in (" | ", " / ", " - ", " – ", " — "):
@@ -293,17 +351,49 @@ def find_content(soup, override_selector=None):
     return None, 0
 
 
+def is_navigable_url(url):
+    """True only for real http(s) page addresses.
+
+    Sites often leave a 'Next' button in place on the newest chapter but
+    point it at "javascript:void(0)" or "#" (a disabled/placeholder link).
+    Playwright can't navigate to those and raises net::ERR_ABORTED, so they
+    must be treated the same as "there is no next chapter yet".
+    """
+    if not url:
+        return False
+    parsed = urlparse(url)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def _resolve_next_href(current_url, el):
+    """Absolute URL for a candidate next-link element, or None if it isn't a
+    real link to another page (missing href, javascript:, a bare '#' anchor,
+    or a link back to the current page)."""
+    if el is None:
+        return None
+    href = (el.get("href") or "").strip()
+    if not href or href.startswith("#") or href.lower().startswith("javascript:"):
+        return None
+    url = urljoin(current_url, href)
+    if not is_navigable_url(url):
+        return None
+    if url.split("#")[0].rstrip("/") == current_url.split("#")[0].rstrip("/"):
+        return None
+    return url
+
+
 def find_next_link(soup, current_url, override_selector=None):
     if override_selector:
-        el = soup.select_one(override_selector)
-        if el and el.get("href"):
-            return urljoin(current_url, el["href"])
-        log(f"  ! --next-selector '{override_selector}' matched no href, falling back to auto-detect")
+        url = _resolve_next_href(current_url, soup.select_one(override_selector))
+        if url:
+            return url
+        log(f"  ! --next-selector '{override_selector}' matched no usable href, falling back to auto-detect")
 
     # rel="next" is the cleanest signal when present.
-    el = soup.select_one('a[rel~="next"]')
-    if el and el.get("href"):
-        return urljoin(current_url, el["href"])
+    for el in soup.select('a[rel~="next"]'):
+        url = _resolve_next_href(current_url, el)
+        if url:
+            return url
 
     # Text/aria-label heuristics.
     for a in soup.find_all("a", href=True):
@@ -312,12 +402,16 @@ def find_next_link(soup, current_url, override_selector=None):
             continue
         for pat in NEXT_TEXT_PATTERNS:
             if re.match(pat, label, re.IGNORECASE):
-                return urljoin(current_url, a["href"])
+                url = _resolve_next_href(current_url, a)
+                if url:
+                    return url
+                break
 
     # class/id containing "next" as a last resort.
-    el = soup.select_one('a[class*="next" i], a[id*="next" i]')
-    if el and el.get("href"):
-        return urljoin(current_url, el["href"])
+    for el in soup.select('a[class*="next" i], a[id*="next" i]'):
+        url = _resolve_next_href(current_url, el)
+        if url:
+            return url
 
     return None
 
@@ -480,6 +574,12 @@ def parse_args():
                     help="Max seconds to wait for the browser tab title to change after navigating "
                          "(default: 15.0). Usually resolves almost instantly once the new page loads, "
                          "so this rarely matters for speed - it's a ceiling, not a fixed wait.")
+    p.add_argument("--site", default=site,
+                    help=f"Current address of the novel site (default: {site}). Chapter links on an old "
+                         f"address ({', '.join(old_sites)}) are switched to this one automatically.")
+    p.add_argument("--save-every", type=int, default=update, metavar="N",
+                    help=f"Save the epub after every N new chapters so progress isn't lost if the "
+                         f"run crashes or is stopped (default: {update}). 0 = only save at the end.")
     p.add_argument("--title-selector", help="CSS selector override for the per-chapter title")
     p.add_argument("--content-selector", help="CSS selector override for the chapter body container")
     p.add_argument("--next-selector", help="CSS selector override for the 'next chapter' link")
@@ -491,6 +591,48 @@ def parse_args():
                          "rebuilding from scratch. Resumes automatically from the last chapter saved "
                          "(recorded in the epub's own metadata by a previous run of this script).")
     return p.parse_args()
+
+
+def save_epub(out_path, title, author, chapters, meta_out):
+    """Write every chapter collected so far to out_path.
+
+    Builds a brand-new EpubBook on each call (rather than re-writing one
+    book object) so it can safely be called many times in one run - once
+    every --save-every chapters, and once at the end. Writes to a temporary file
+    first and then swaps it in, so a crash DURING a save can't leave a
+    half-written, unreadable epub where the good one used to be.
+    """
+    book = epub.EpubBook()
+    book.set_identifier(f"webnovel-{sanitize_filename(title)}")
+    book.set_title(title)
+    book.set_language("en")
+    book.add_author(author)
+
+    spine = ["nav"]
+    toc_entries = []
+    for ch in chapters:
+        c = epub.EpubHtml(title=ch["title"], file_name=ch["file_name"], lang="en")
+        c.content = ch["content"]
+        book.add_item(c)
+        spine.append(c)
+        toc_entries.append(c)
+
+    book.toc = tuple(toc_entries)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = spine
+
+    book.add_item(epub.EpubItem(
+        uid=META_ITEM_ID, file_name=META_FILENAME,
+        media_type="application/json",
+        content=json.dumps(meta_out).encode("utf-8"),
+    ))
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
+    epub.write_epub(str(tmp_path), book)
+    tmp_path.replace(out_path)
 
 
 def main():
@@ -527,232 +669,270 @@ def main():
         log("ERROR: could not determine book title/author - pass --title/--author.")
         sys.exit(1)
 
+    # Switch any links on the site's old address over to its current one
+    # (see `site` / old_sites at the top of the file).
+    args.start_url = migrate_url(args.start_url, args.site)
+    toc_url = migrate_url(toc_url, args.site)
+    for key in ("start_url", "last_chapter_url"):
+        if meta.get(key):
+            new_url = migrate_url(meta[key], args.site)
+            if new_url != meta[key]:
+                log(f"Site moved: {meta[key]}\n         -> {new_url}")
+                meta[key] = new_url
+
+    # Fill in the known-good selectors for this site for any not given.
+    first_url = meta.get("last_chapter_url") if args.update else args.start_url
+    defaults = SITE_DEFAULT_SELECTORS.get(_host(first_url or ""), {})
+    if args.next_selector is None:
+        args.next_selector = defaults.get("next")
+    if args.content_selector is None:
+        args.content_selector = defaults.get("content")
+    if args.title_selector is None:
+        args.title_selector = defaults.get("title")
+
     existing_count = len(existing_chapters)
 
-    book = None
-    spine = ["nav"]
-    toc_entries = []
+    # Every chapter that belongs in the epub: those already in it (--update)
+    # plus each new one as it's fetched. save_epub() writes this whole list.
+    all_chapters = list(existing_chapters)
+    collected = 0
+    last_saved_url = meta.get("last_chapter_url") if args.update else None
+    saved_count = 0  # how many new chapters are already safely on disk
 
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=not args.headful)
+    def build_meta():
+        return {
+            "schema": 1,
+            "start_url": meta.get("start_url") if args.update else args.start_url,
+            "toc_url": toc_url,
+            "last_chapter_url": last_saved_url,
+            "title": title,
+            "author": author,
+            "chapter_count": existing_count + collected,
+        }
 
-        # ---- Work out what needs fetching this run ----
-        chapter_urls = None     # a predetermined list = TOC mode; None = discover via next-link
-        start_fetch_url = None
+    def checkpoint(reason):
+        nonlocal saved_count
+        if args.inspect or collected == 0 or collected == saved_count:
+            return
+        save_epub(out_path, title, author, all_chapters, build_meta())
+        saved_count = collected
+        log(f"  saved {out_path} ({existing_count + collected} chapters total) - {reason}")
 
-        if args.update:
-            resume_from_url = meta["last_chapter_url"]
-            if toc_url:
-                full_list = load_toc_chapter_urls(browser, toc_url, resume_from_url)
-                chapter_urls = full_list[1:]  # [0] is the already-saved last chapter
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=not args.headful)
+
+            # ---- Work out what needs fetching this run ----
+            chapter_urls = None     # a predetermined list = TOC mode; None = discover via next-link
+            start_fetch_url = None
+
+            if args.update:
+                resume_from_url = meta["last_chapter_url"]
+                if toc_url:
+                    full_list = load_toc_chapter_urls(browser, toc_url, resume_from_url)
+                    chapter_urls = full_list[1:]  # [0] is the already-saved last chapter
+                    if args.chapters is not None:
+                        chapter_urls = chapter_urls[: args.chapters]
+                    if not chapter_urls:
+                        log("Already up to date - no new chapters found on the table of contents.")
+                        browser.close()
+                        return
+                else:
+                    next_url = discover_next_url(browser, resume_from_url, args.next_selector)
+                    if next_url is None:
+                        log("Already up to date - no new 'next chapter' link found.")
+                        browser.close()
+                        return
+                    start_fetch_url = next_url
+            elif toc_url:
+                chapter_urls = load_toc_chapter_urls(browser, toc_url, args.start_url)
                 if args.chapters is not None:
                     chapter_urls = chapter_urls[: args.chapters]
-                if not chapter_urls:
-                    log("Already up to date - no new chapters found on the table of contents.")
-                    browser.close()
-                    return
             else:
-                next_url = discover_next_url(browser, resume_from_url, args.next_selector)
-                if next_url is None:
-                    log("Already up to date - no new 'next chapter' link found.")
-                    browser.close()
-                    return
-                start_fetch_url = next_url
-        elif toc_url:
-            chapter_urls = load_toc_chapter_urls(browser, toc_url, args.start_url)
-            if args.chapters is not None:
-                chapter_urls = chapter_urls[: args.chapters]
-        else:
-            start_fetch_url = args.start_url
+                start_fetch_url = args.start_url
 
-        using_toc_list = chapter_urls is not None
+            using_toc_list = chapter_urls is not None
 
-        if not args.inspect:
-            book = epub.EpubBook()
-            book.set_identifier(f"webnovel-{sanitize_filename(title)}")
-            book.set_title(title)
-            book.set_language("en")
-            book.add_author(author)
-            # Carry over chapters already in the existing epub (--update).
-            for ch in existing_chapters:
-                c = epub.EpubHtml(title=ch["title"], file_name=ch["file_name"], lang="en")
-                c.content = ch["content"]
-                book.add_item(c)
-                spine.append(c)
-                toc_entries.append(c)
+            current_url = start_fetch_url
+            # Tracks the previous chapter's <title> and a content snippet. Used
+            # below to actively confirm the browser has actually rendered a NEW
+            # page before we read it - see the big comment at the goto call.
+            previous_title = None
+            previous_signature = None
 
-        current_url = start_fetch_url
-        collected = 0
-        last_saved_url = meta.get("last_chapter_url") if args.update else None
-        # Tracks the previous chapter's <title> and a content snippet. Used
-        # below to actively confirm the browser has actually rendered a NEW
-        # page before we read it - see the big comment at the goto call.
-        previous_title = None
-        previous_signature = None
-
-        chapter_index = 0
-        while True:
-            if args.chapters is not None and chapter_index >= args.chapters:
-                break
-            if using_toc_list:
-                if chapter_index >= len(chapter_urls):
+            chapter_index = 0
+            while True:
+                if args.chapters is not None and chapter_index >= args.chapters:
                     break
-                url = chapter_urls[chapter_index]
-            else:
-                url = current_url
-                if not url:
-                    hint = ""
-                    if args.chapters is not None and chapter_index < args.chapters:
-                        hint = (" If the site has one but it wasn't detected, pass --next-selector, "
-                                "or use --toc-url instead.")
-                    log(f"Stopped: no more chapters found after {collected} new chapter(s).{hint}")
-                    break
+                if using_toc_list:
+                    if chapter_index >= len(chapter_urls):
+                        break
+                    url = chapter_urls[chapter_index]
+                else:
+                    url = current_url
+                    if not url:
+                        hint = ""
+                        if args.chapters is not None and chapter_index < args.chapters:
+                            hint = (" If the site has one but it wasn't detected, pass --next-selector, "
+                                    "or use --toc-url instead.")
+                        log(f"Stopped: no more chapters found after {collected} new chapter(s).{hint}")
+                        break
 
-            overall_num = existing_count + chapter_index + 1
-            label = f"{overall_num}/{existing_count + args.chapters}" if args.chapters is not None else str(overall_num)
-            log(f"[{label}] Fetching {url}")
+                overall_num = existing_count + chapter_index + 1
+                label = f"{overall_num}/{existing_count + args.chapters}" if args.chapters is not None else str(overall_num)
+                log(f"[{label}] Fetching {url}")
 
-            # Some JS-heavy sites (this one included) apparently cache
-            # per-chapter "reading content" client-side (localStorage/
-            # IndexedDB-style caching is common with React Query/SWR) keyed
-            # in a way that doesn't get invalidated on a plain reload - the
-            # page shell and <title> update correctly per URL, but the
-            # article body itself stays stuck on whatever was cached first.
-            # That cache lives in browser storage, which persists across
-            # page.reload() within the same context. To defeat it, EVERY
-            # attempt below runs in a brand-new, storage-free browser
-            # context (no cookies, no localStorage, no IndexedDB, no
-            # Service Worker registrations carried over) - as close to a
-            # fresh incognito tab as possible - so there's nothing left for
-            # a stale client-side cache to read from.
-            max_attempts = 3
-            content_el = text_len = soup = chapter_title = signature = None
-            for attempt in range(1, max_attempts + 1):
-                if attempt > 1:
-                    log(f"  retry {attempt}/{max_attempts}: {url} (fresh browser session)")
+                # Some JS-heavy sites (this one included) apparently cache
+                # per-chapter "reading content" client-side (localStorage/
+                # IndexedDB-style caching is common with React Query/SWR) keyed
+                # in a way that doesn't get invalidated on a plain reload - the
+                # page shell and <title> update correctly per URL, but the
+                # article body itself stays stuck on whatever was cached first.
+                # That cache lives in browser storage, which persists across
+                # page.reload() within the same context. To defeat it, EVERY
+                # attempt below runs in a brand-new, storage-free browser
+                # context (no cookies, no localStorage, no IndexedDB, no
+                # Service Worker registrations carried over) - as close to a
+                # fresh incognito tab as possible - so there's nothing left for
+                # a stale client-side cache to read from.
+                max_attempts = 3
+                content_el = text_len = soup = chapter_title = signature = None
+                for attempt in range(1, max_attempts + 1):
+                    if attempt > 1:
+                        log(f"  retry {attempt}/{max_attempts}: {url} (fresh browser session)")
 
-                context = browser.new_context(user_agent=DEFAULT_USER_AGENT)
-                page = context.new_page()
-                try:
+                    context = browser.new_context(user_agent=DEFAULT_USER_AGENT)
+                    page = context.new_page()
                     try:
-                        # domcontentloaded (not networkidle) as the primary
-                        # gate: on sites with analytics beacons, ads, or
-                        # long-lived connections, "networkidle" can time out
-                        # on every single navigation. The checks below are
-                        # the real safeguard against reading stale content;
-                        # this goto just needs to get the navigation started.
-                        page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                    except PlaywrightTimeoutError:
-                        log("  ! page load timed out, continuing with whatever loaded")
-
-                    if previous_title is not None:
                         try:
-                            page.wait_for_function(
-                                "(prev) => document.title !== prev",
-                                arg=previous_title,
-                                timeout=args.title_wait_timeout * 1000 * attempt,
-                            )
+                            # domcontentloaded (not networkidle) as the primary
+                            # gate: on sites with analytics beacons, ads, or
+                            # long-lived connections, "networkidle" can time out
+                            # on every single navigation. The checks below are
+                            # the real safeguard against reading stale content;
+                            # this goto just needs to get the navigation started.
+                            page.goto(url, wait_until="domcontentloaded", timeout=45000)
                         except PlaywrightTimeoutError:
-                            log("  ! page title didn't change after navigating - the new chapter may not "
-                                "have finished loading; content below could be stale/duplicated")
+                            log("  ! page load timed out, continuing with whatever loaded")
 
-                    # Best-effort extra settle time for any late-loading content.
-                    # Not fatal if this times out - the checks above and below
-                    # are what actually guard against stale content.
-                    try:
-                        page.wait_for_load_state("networkidle", timeout=args.settle_timeout * 1000 * attempt)
-                    except PlaywrightTimeoutError:
-                        pass
+                        if previous_title is not None:
+                            try:
+                                page.wait_for_function(
+                                    "(prev) => document.title !== prev",
+                                    arg=previous_title,
+                                    timeout=args.title_wait_timeout * 1000 * attempt,
+                                )
+                            except PlaywrightTimeoutError:
+                                log("  ! page title didn't change after navigating - the new chapter may not "
+                                    "have finished loading; content below could be stale/duplicated")
 
-                    prune_hidden_elements(page)
-                    html = page.content()
-                    page_title_now = page.title()
-                finally:
-                    context.close()
+                        # Best-effort extra settle time for any late-loading content.
+                        # Not fatal if this times out - the checks above and below
+                        # are what actually guard against stale content.
+                        try:
+                            page.wait_for_load_state("networkidle", timeout=args.settle_timeout * 1000 * attempt)
+                        except PlaywrightTimeoutError:
+                            pass
 
-                soup = BeautifulSoup(html, "html.parser")
-                content_el, text_len = find_content(soup, args.content_selector)
+                        prune_hidden_elements(page)
+                        html = page.content()
+                        page_title_now = page.title()
+                    finally:
+                        context.close()
 
-                if content_el is None or text_len < MIN_PARAGRAPH_CHARS_FOR_CONTENT:
-                    log(f"  ! Could not find chapter body text on {url} (best guess had {text_len} "
-                        f"chars). Browser tab title right now: {page_title_now!r}")
-                    content_el = None
-                    if attempt < max_attempts:
-                        time.sleep(2 * attempt)
-                        continue
+                    soup = BeautifulSoup(html, "html.parser")
+                    content_el, text_len = find_content(soup, args.content_selector)
+
+                    if content_el is None or text_len < MIN_PARAGRAPH_CHARS_FOR_CONTENT:
+                        log(f"  ! Could not find chapter body text on {url} (best guess had {text_len} "
+                            f"chars). Browser tab title right now: {page_title_now!r}")
+                        content_el = None
+                        if attempt < max_attempts:
+                            time.sleep(2 * attempt)
+                            continue
+                        break
+
+                    signature = content_el.get_text(" ", strip=True)[:300]
+                    log(f"  tab title: {page_title_now!r} | content: {text_len} chars")
+
+                    if previous_signature is not None and signature == previous_signature:
+                        log(f"  ! Content is identical to the previous chapter (attempt {attempt}/{max_attempts}).")
+                        content_el = None
+                        if attempt < max_attempts:
+                            time.sleep(2 * attempt)
+                            continue
+                        log("  ! Gave up after retries - stopping here rather than writing duplicate "
+                            "chapters. This site may need longer waits than the script allows for; "
+                            "try again later, or ask for the timeouts to be tuned further with this log "
+                            "output.")
+                        break
+
+                    break  # got distinct, real content - stop retrying
+
+                if content_el is None:
                     break
 
-                signature = content_el.get_text(" ", strip=True)[:300]
-                log(f"  tab title: {page_title_now!r} | content: {text_len} chars")
+                content_el = sanitize_content(content_el)
+                chapter_title = find_title(soup, content_el, args.title_selector)
 
-                if previous_signature is not None and signature == previous_signature:
-                    log(f"  ! Content is identical to the previous chapter (attempt {attempt}/{max_attempts}).")
-                    content_el = None
-                    if attempt < max_attempts:
-                        time.sleep(2 * attempt)
-                        continue
-                    log("  ! Gave up after retries - stopping here rather than writing duplicate "
-                        "chapters. This site may need longer waits than the script allows for; "
-                        "try again later, or ask for the timeouts to be tuned further with this log "
-                        "output.")
-                    break
+                for p_tag in content_el.find_all("p"):
+                    if p_tag.get_text(strip=True) in args.strip_phrase:
+                        p_tag.decompose()
 
-                break  # got distinct, real content - stop retrying
+                # Many sites repeat the chapter title as a heading inside the
+                # content container itself; drop it so we don't end up with the
+                # title twice (once from find_title/our own <h1>, once from theirs).
+                def _norm(s):
+                    return re.sub(r"\s+", " ", s).strip().lower()
 
-            if content_el is None:
-                break
+                for heading in content_el.find_all(["h1", "h2", "h3"]):
+                    h_text = _norm(heading.get_text())
+                    if h_text and (h_text in _norm(chapter_title) or _norm(chapter_title) in h_text):
+                        heading.decompose()
 
-            content_el = sanitize_content(content_el)
-            chapter_title = find_title(soup, content_el, args.title_selector)
-
-            for p_tag in content_el.find_all("p"):
-                if p_tag.get_text(strip=True) in args.strip_phrase:
-                    p_tag.decompose()
-
-            # Many sites repeat the chapter title as a heading inside the
-            # content container itself; drop it so we don't end up with the
-            # title twice (once from find_title/our own <h1>, once from theirs).
-            def _norm(s):
-                return re.sub(r"\s+", " ", s).strip().lower()
-
-            for heading in content_el.find_all(["h1", "h2", "h3"]):
-                h_text = _norm(heading.get_text())
-                if h_text and (h_text in _norm(chapter_title) or _norm(chapter_title) in h_text):
-                    heading.decompose()
-
-            if not using_toc_list:
-                next_url = find_next_link(soup, url, args.next_selector)
-
-            if args.inspect:
-                snippet = content_el.get_text(" ", strip=True)[:400]
-                print("=" * 70)
-                print(f"URL:      {url}")
-                print(f"Title:    {chapter_title}")
-                print(f"Content:  {text_len} chars of paragraph text. First 400 chars:")
-                print(f"          {snippet}")
                 if not using_toc_list:
-                    print(f"Next URL: {next_url}")
-                print("=" * 70)
-            else:
-                chap_id = f"chap_{existing_count + chapter_index + 1:04d}"
-                c = epub.EpubHtml(title=chapter_title, file_name=f"{chap_id}.xhtml", lang="en")
-                c.content = build_chapter_html(chapter_title, content_el)
-                book.add_item(c)
-                spine.append(c)
-                toc_entries.append(c)
+                    next_url = find_next_link(soup, url, args.next_selector)
 
-            collected += 1
-            last_saved_url = url
-            previous_title = page_title_now
-            previous_signature = signature
-            chapter_index += 1
+                if args.inspect:
+                    snippet = content_el.get_text(" ", strip=True)[:400]
+                    print("=" * 70)
+                    print(f"URL:      {url}")
+                    print(f"Title:    {chapter_title}")
+                    print(f"Content:  {text_len} chars of paragraph text. First 400 chars:")
+                    print(f"          {snippet}")
+                    if not using_toc_list:
+                        print(f"Next URL: {next_url}")
+                    print("=" * 70)
+                else:
+                    chap_id = f"chap_{existing_count + chapter_index + 1:04d}"
+                    all_chapters.append({
+                        "file_name": f"{chap_id}.xhtml",
+                        "title": chapter_title,
+                        "content": build_chapter_html(chapter_title, content_el),
+                    })
 
-            if not using_toc_list:
-                current_url = next_url
+                collected += 1
+                last_saved_url = url
+                previous_title = page_title_now
+                previous_signature = signature
+                chapter_index += 1
 
-            time.sleep(args.delay)
+                if args.save_every and collected % args.save_every == 0:
+                    checkpoint(f"autosave every {args.save_every} chapters")
 
-        browser.close()
+                if not using_toc_list:
+                    current_url = next_url
+
+                time.sleep(args.delay)
+
+            browser.close()
+    except BaseException:
+        # Crash, network error or Ctrl+C: keep whatever was fetched so far.
+        try:
+            checkpoint("saved before exiting on error")
+        except Exception as save_err:
+            log(f"  ! could not save progress before exiting: {save_err}")
+        raise
 
     if args.inspect:
         log(f"Inspect mode: no epub written. Reviewed {collected} new chapter(s).")
@@ -765,28 +945,7 @@ def main():
             log("No chapters were collected; nothing to write.")
         sys.exit(1)
 
-    book.toc = tuple(toc_entries)
-    book.add_item(epub.EpubNcx())
-    book.add_item(epub.EpubNav())
-    book.spine = spine
-
-    meta_out = {
-        "schema": 1,
-        "start_url": meta.get("start_url") if args.update else args.start_url,
-        "toc_url": toc_url,
-        "last_chapter_url": last_saved_url,
-        "title": title,
-        "author": author,
-        "chapter_count": existing_count + collected,
-    }
-    meta_item = epub.EpubItem(
-        uid=META_ITEM_ID, file_name=META_FILENAME,
-        media_type="application/json",
-        content=json.dumps(meta_out).encode("utf-8"),
-    )
-    book.add_item(meta_item)
-
-    epub.write_epub(str(out_path), book)
+    checkpoint("finished")
     if args.update:
         log(f"Added {collected} new chapter(s) - {out_path} now has {existing_count + collected} total.")
     else:
